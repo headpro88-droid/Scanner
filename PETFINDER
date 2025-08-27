@@ -1,0 +1,205 @@
+-- 🌟 Crystalistic Jackpot Finder - Secret + Partial Match + Full Scan 🌟
+-- credits: hac4er
+
+local Players         = game:GetService("Players")
+local LocalPlayer     = Players.LocalPlayer
+local HttpService     = game:GetService("HttpService")
+local TeleportService = game:GetService("TeleportService")
+local TweenService    = game:GetService("TweenService")
+local UserInputService= game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local DEBUG = false -- true = print all checks
+
+local SEARCH_ACTIVE  = true
+local JACKPOT_FOUND  = false
+
+-- Good pets
+local GOOD_PETS = {
+    "Orcalero Orcala", "Trippi Troppi Troppa Trippa", "La Vacca Saturno Saturnita",
+    "Los Tralalalitos", "Los Tralalalitas", "Las Vaquitas Saturnitas", "Graipuss Medussi",
+    "Pot Hotspot", "La Grande Combinasion", "Los Combinasionas", "Los Hotspotitos",
+    "Garama And Madungdung", "Dragon Cannelloni"
+}
+local RARITY_TARGETS = { "Secret" }
+
+-- Trash pets
+local BAD_PETS = { "Cocofanto Elefanto", "Cocofanto" }
+
+-- Helpers
+local function normalize(str)
+    return string.lower((tostring(str or "")):gsub("[%p]", ""):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function containsMatch(name, list)
+    local n = normalize(name)
+    for _, pattern in ipairs(list) do
+        if n:find(normalize(pattern), 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+-- Popup
+local function showPopup(petName, rarity)
+    local g = Instance.new("ScreenGui")
+    g.Name = "CrystalisticPopup"
+    g.ResetOnSpawn = false
+    g.Parent = LocalPlayer:WaitForChild("PlayerGui")
+
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(0, 400, 0, 100)
+    f.Position = UDim2.new(0.5, -200, -0.2, 0)
+    f.BackgroundColor3 = Color3.fromRGB(255, 215, 0) -- gold for Secret
+    f.BorderSizePixel = 0
+    Instance.new("UICorner", f).CornerRadius = UDim.new(0, 25)
+    f.Parent = g
+
+    local s = Instance.new("UIStroke", f)
+    s.Thickness = 4
+    s.Color = Color3.fromRGB(255, 255, 255)
+
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(1, -20, 1, -20)
+    t.Position = UDim2.new(0, 10, 0, 10)
+    t.BackgroundTransparency = 1
+    t.Text = "🐾 " .. petName .. "\nJackpot Found!"
+    t.TextWrapped = true
+    t.TextScaled = true
+    t.Font = Enum.Font.GothamBold
+    t.TextColor3 = Color3.new(0, 0, 0)
+    t.Parent = f
+
+    TweenService:Create(f, TweenInfo.new(0.25), {Position = UDim2.new(0.5, -200, 0.06, 0)}):Play()
+    task.delay(7, function()
+        TweenService:Create(f, TweenInfo.new(0.25), {Position = UDim2.new(0.5, -200, -0.2, 0)}):Play()
+        task.delay(0.25, function() g:Destroy() end)
+    end)
+end
+
+-- Jackpot
+local function onJackpot(foundPet)
+    if JACKPOT_FOUND then return end
+    JACKPOT_FOUND = true
+    SEARCH_ACTIVE = false
+    print("[STOP] Jackpot found:", foundPet.name, "| rarity:", foundPet.rarity)
+    showPopup(foundPet.name, foundPet.rarity)
+end
+
+-- Scan pets
+local function scanForGoodPet()
+    local containers = { workspace, ReplicatedStorage }
+    for _, container in ipairs(containers) do
+        for _, inst in ipairs(container:GetDescendants()) do
+            if inst:IsA("Model") and inst.Name then
+                local n = inst.Name
+
+                -- Skip bad pets
+                if containsMatch(n, BAD_PETS) then
+                    print("[HOP] Leaving: bad pet found ->", n)
+                    return "BAD"
+                end
+
+                -- Must have "Secret" rarity in name
+                if containsMatch(n, RARITY_TARGETS) then
+                    if containsMatch(n, GOOD_PETS) then
+                        print("[STOP] Jackpot matched ->", n)
+                        return { name = n, rarity = "Secret" }
+                    else
+                        if DEBUG then print("[SKIP] Rarity Secret but not in GOOD_PETS:", n) end
+                    end
+                end
+            end
+        end
+    end
+    print("[HOP] Leaving: no good pets found")
+    return {}
+end
+
+-- Server hopping
+local function safeJSON(str)
+    local ok, d = pcall(function() return HttpService:JSONDecode(str) end)
+    return ok and d or nil
+end
+
+local function fetchServers(placeId, cursor)
+    local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100"):format(placeId)
+    if cursor and cursor ~= "" then url ..= "&cursor=" .. HttpService:UrlEncode(cursor) end
+    local ok, body = pcall(function() return game:HttpGet(url) end)
+    if not ok or not body or #body == 0 then return nil end
+    return safeJSON(body)
+end
+
+local serverList, cursorCache = {}, ""
+local function refillServerList()
+    local data = fetchServers(game.PlaceId, cursorCache)
+    if data and type(data.data) == "table" then
+        serverList = {}
+        for _, s in ipairs(data.data) do
+            if s.id ~= game.JobId and tonumber(s.playing or 0) < tonumber(s.maxPlayers or 0) then
+                table.insert(serverList, s.id)
+            end
+        end
+        cursorCache = data.nextPageCursor or ""
+        return #serverList > 0
+    end
+    return false
+end
+
+local function hopNextServer()
+    if not SEARCH_ACTIVE or JACKPOT_FOUND then return end
+    if #serverList == 0 then if not refillServerList() then return end end
+    if not SEARCH_ACTIVE or JACKPOT_FOUND then return end
+    local serverId = table.remove(serverList, 1)
+    TeleportService:TeleportToPlaceInstance(game.PlaceId, serverId, LocalPlayer, { crystal_goodfinder = true })
+end
+
+-- Auto finder
+local function autoFinder()
+    task.delay(7, function() -- longer wait for pet load
+        if not SEARCH_ACTIVE or JACKPOT_FOUND then return end
+        local found = scanForGoodPet()
+        if found == "BAD" then hopNextServer() return end
+        if type(found) == "table" and #found == 0 then
+            task.wait(2)
+            if not SEARCH_ACTIVE or JACKPOT_FOUND then return end
+            found = scanForGoodPet()
+        end
+        if type(found) == "table" and found.name then
+            onJackpot(found)
+            return
+        end
+        if JACKPOT_FOUND then return end
+        hopNextServer()
+    end)
+end
+
+-- Resume after teleport
+local function checkTeleportResume()
+    local joinData = LocalPlayer:GetJoinData()
+    local td = joinData and joinData.TeleportData
+    if td and td.crystal_goodfinder then autoFinder() end
+end
+checkTeleportResume()
+
+TeleportService.TeleportInitFailed:Connect(function()
+    if not SEARCH_ACTIVE or JACKPOT_FOUND then return end
+    hopNextServer()
+end)
+
+-- Stop hotkey
+UserInputService.InputBegan:Connect(function(input, gp)
+    if gp then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        if JACKPOT_FOUND then return end
+        SEARCH_ACTIVE = false
+        print("[Finder] Stopped by user (RightShift).")
+    end
+end)
+
+-- Start
+local jd = LocalPlayer:GetJoinData()
+if not (jd and jd.TeleportData and jd.TeleportData.crystal_goodfinder) then
+    autoFinder()
+end
